@@ -1,7 +1,8 @@
 'use client';
 /* =========================================================
    "Use my car": a photo becomes a 3D model, or a 3D scan is dropped in.
-   Photo → 3D runs on public Hugging Face Spaces (free, open-source models,
+   Photo → 3D: first the site's own route /api/car3d (TRELLIS on fal.ai, paid,
+   only if FAL_KEY is set), otherwise public Hugging Face Spaces (free, open-source models,
    no key), called from the visitor's browser: each visitor uses their own
    free daily GPU time (about 2 minutes a day without a Hugging Face account).
    1. Stable Fast 3D (Stability AI): fast, textured, asks ~60 s of GPU per call
@@ -48,12 +49,35 @@ async function trellis2(photo: File, onStep: Step) {
   return urlOf((await app.predict('/extract_glb', [120000, 1024])).data);
 }
 
-/** photo → .glb (ArrayBuffer). Throws QuotaError when today's free GPU time is used up. */
-export async function photoToGlb(photo: File, onStep: Step): Promise<ArrayBuffer> {
+/* the photo, made smaller before it travels (servers cap uploads at a few MB) */
+async function shrink(photo: File, max = 1024): Promise<Blob> {
+  const img = await createImageBitmap(photo);
+  const k = Math.min(1, max / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
+  return new Promise(res => c.toBlob(b => res(b ?? photo), 'image/jpeg', .9));
+}
+
+/* 0. the site's own paid route (better model, see /api/car3d) — only when it is switched on */
+async function paid(photos: File[], onStep: Step) {
+  const body = new FormData();
+  for (const [i, p] of photos.entries()) body.append('photo', new File([await shrink(p)], `car-${i}.jpg`, { type: 'image/jpeg' }));
+  onStep(1);
+  const t = setTimeout(() => onStep(2), 4000), t2 = setTimeout(() => onStep(3), 14000);
+  try {
+    const res = await fetch('/api/car3d', { method: 'POST', body });
+    if (!res.ok) return null; // off, out of credit, limit reached → the free models take over
+    return ((await res.json()) as { url?: string }).url ?? null;
+  } catch { return null; } finally { clearTimeout(t); clearTimeout(t2); }
+}
+
+/** photos → .glb (ArrayBuffer). Several photos (front, back, sides) go to the paid route,
+    which uses them all; the free models use the first one. Throws QuotaError when today's free GPU time is used up. */
+export async function photoToGlb(photos: File[], onStep: Step): Promise<ArrayBuffer> {
   onStep(0);
-  let url: string | null = null, quota = false;
-  for (const run of [stableFast3d, trellis2]) {
-    try { url = await run(photo, onStep); if (url) break; }
+  let url: string | null = await paid(photos, onStep), quota = false;
+  if (!url) for (const run of [stableFast3d, trellis2]) {
+    try { url = await run(photos[0], onStep); if (url) break; }
     catch (e) { console.warn('[my car]', run.name, e); if (isQuota(e)) quota = true; }
   }
   if (!url) throw quota ? new QuotaError('quota') : new Error('No model returned');
@@ -90,4 +114,50 @@ export async function loadCustom(buf: ArrayBuffer): Promise<THREE.Object3D> {
   });
   root.updateMatrixWorld(true);
   return root;
+}
+
+/* ---------- "3D scan" look for cars made from a photo ----------
+   A single photo gives the AI only one side: the rest is guessed and the colours
+   come out blurry. Instead of pretending it is a photo-real car, show it the way
+   a scanner does: dark body, glowing edges, scan lines and a sweep that passes over it.
+   The photo colours stay visible, faintly. Each mesh keeps its own material for "Photo colours". */
+const scanVert = /* glsl */`
+  varying vec3 vN; varying vec3 vV; varying vec2 vUv; varying float vY;
+  void main() {
+    vUv = uv;
+    vec4 w = modelMatrix * vec4(position, 1.0);
+    vY = w.y;
+    vec4 mv = viewMatrix * w;
+    vN = normalize(normalMatrix * normal);
+    vV = normalize(-mv.xyz);
+    gl_Position = projectionMatrix * mv;
+  }`;
+const scanFrag = /* glsl */`
+  uniform sampler2D map; uniform float hasMap; uniform float time;
+  varying vec3 vN; varying vec3 vV; varying vec2 vUv; varying float vY;
+  void main() {
+    vec3 tex = hasMap > .5 ? texture2D(map, vUv).rgb : vec3(.5);
+    float lum = dot(tex, vec3(.299, .587, .114));
+    vec3 body = mix(vec3(.01, .015, .03), mix(vec3(.12, .2, .28), tex, .35), lum);
+    float fres = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), 2.4);
+    float lines = smoothstep(.9, 1.0, fract(vY * 22.0)) * .5;
+    float sweepY = mod(time * .7, 2.8) - .2;
+    float sweep = exp(-pow((vY - sweepY) * 9.0, 2.0));
+    vec3 c = body + fres * vec3(.35, .85, 1.0) * 1.05 + lines * vec3(.4, .8, 1.0) * (.25 + fres) + sweep * vec3(1.0, .2, .28);
+    gl_FragColor = vec4(c, 1.0);
+  }`;
+const scanUniforms = { time: { value: 0 } };
+export const scanTime = scanUniforms.time;
+const photoMats = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
+export function setScanLook(root: THREE.Object3D, on: boolean) {
+  root.traverse(o => {
+    const m = o as THREE.Mesh; if (!m.isMesh) return;
+    if (!photoMats.has(m)) photoMats.set(m, m.material);
+    if (!on) { m.material = photoMats.get(m)!; return; }
+    const src = photoMats.get(m)!, first = (Array.isArray(src) ? src[0] : src) as THREE.MeshStandardMaterial;
+    m.material = new THREE.ShaderMaterial({
+      vertexShader: scanVert, fragmentShader: scanFrag,
+      uniforms: { map: { value: first.map ?? null }, hasMap: { value: first.map ? 1 : 0 }, time: scanUniforms.time },
+    });
+  });
 }

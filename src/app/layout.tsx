@@ -10,6 +10,7 @@ import { GATE_KEY } from '@/lib/keys';
 import Chrome from '@/components/Chrome';
 import Nav from '@/components/Nav';
 import Footer from '@/components/Footer';
+import HideOn from '@/components/HideOn';
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -36,7 +37,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
           <Chrome />
           <Nav />
           <main id="top">{children}</main>
-          <Footer />
+          <HideOn paths={['/diagnose']}><Footer /></HideOn>
         </MotionProvider>
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(businessJsonLd) }} />
       </body>

@@ -65,8 +65,17 @@ export default function Garage() {
   const [paint, setPaint] = useState(diagnose.paints[1].variant);
   const [custom, setCustom] = useState<THREE.Object3D | null>(null);
   const [turn, setTurn] = useState(0);
+  const [scanLook, setScanLook] = useState(true);
+  const [shots, setShots] = useState<(File | null)[]>([null, null, null, null]);
+  const thumbs = useMemo(() => shots.map(f => f ? URL.createObjectURL(f) : null), [shots]);
+  useEffect(() => () => thumbs.forEach(u => u && URL.revokeObjectURL(u)), [thumbs]);
   const [mine, setMine] = useState<'closed' | 'open' | 'working' | 'error' | 'quota'>('closed');
   const [mineStep, setMineStep] = useState(0);
+  const [premium, setPremium] = useState<{ on: boolean; left: number } | null>(null);
+  useEffect(() => { // is the better (paid) AI on, and how many cars are left in its budget
+    if (mine !== 'open') return;
+    fetch('/api/car3d').then(r => r.ok ? r.json() : null).then(setPremium).catch(() => setPremium(null));
+  }, [mine]);
   // glass
   const [step, setStep] = useState<StepId>('impact');
   const [impact, setImpact] = useState<PickInfo | null>(null);
@@ -130,6 +139,15 @@ export default function Garage() {
     }
     return () => { vis.disconnect(); mq.removeEventListener('change', onMq); motor.current?.stop(); roadRef.current?.stop(); };
   }, []);
+
+  /* ---------- full-screen garage: the page itself never scrolls (the wheel zooms the car) ---------- */
+  useEffect(() => {
+    if (stacked) return;
+    const html = document.documentElement;
+    window.scrollTo(0, 0);
+    html.classList.add('gx-lock');
+    return () => html.classList.remove('gx-lock');
+  }, [stacked]);
 
   /* ---------- the total counts up ---------- */
   const shown = useRef({ v: 0 });
@@ -221,17 +239,18 @@ export default function Garage() {
   };
 
   /* ---------- use my car ---------- */
-  const fromPhoto = async (f: File) => {
+  const fromPhotos = async (fs: File[]) => {
+    if (!fs.length) return;
     setMine('working'); setMineStep(0);
     try {
       const { photoToGlb, loadCustom } = await import('@/lib/scan');
-      const obj = await loadCustom(await photoToGlb(f, setMineStep));
-      takeCustom(obj);
+      const obj = await loadCustom(await photoToGlb(fs, setMineStep));
+      takeCustom(obj); setScanLook(true);
     } catch (e) { console.error('[my car]', e); setMine((e as Error).message === 'quota' ? 'quota' : 'error'); }
   };
   const fromScan = async (f: File) => {
     setMine('working'); setMineStep(4);
-    try { const { loadCustom } = await import('@/lib/scan'); takeCustom(await loadCustom(await f.arrayBuffer())); }
+    try { const { loadCustom } = await import('@/lib/scan'); takeCustom(await loadCustom(await f.arrayBuffer())); setScanLook(false); }
     catch (e) { console.error('[my car]', e); setMine('error'); }
   };
   const takeCustom = (obj: THREE.Object3D) => {
@@ -250,9 +269,9 @@ export default function Garage() {
   const comp = composition[part];
 
   return (
-    <section className={`gx is-${mode}${intro ? ' is-intro' : ''}${panel ? ' has-panel' : ''}`} ref={ref} aria-label="The 3D garage">
+    <section className={`gx is-${mode}${intro ? ' is-intro' : ''}${panel ? ' has-panel' : ''}`} ref={ref} aria-label="The 3D garage" data-lenis-prevent={stacked ? undefined : ''}>
       <div className="gx__stage" data-cursor="">
-        <Scene mode={mode} intro={intro} lifted={lifted} paint={paint} custom={custom} customTurn={turn}
+        <Scene mode={mode} intro={intro} lifted={lifted} paint={paint} custom={custom} customTurn={turn} scanLook={scanLook}
           view={view} picking={mode === 'glass' && (step === 'impact' || step === 'damage')} impact={impact} kind={kind} inch={shownInch} runner={shownRunner}
           base={mode === 'glass' && (step === 'glass' || step === 'install' || step === 'build') ? base : installed ? base : null}
           addons={(mode === 'glass' && (step === 'glass' || step === 'install' || step === 'build')) || installed ? picked.map(a => a.id) : []}
@@ -311,11 +330,19 @@ export default function Garage() {
               {mine === 'working' ? (
                 <ul className="gx__check">{G.yourCar.working.map((s, i) => <li key={s} className={i < mineStep ? 'is-done' : i === mineStep ? 'is-on' : ''}><i />{s}</li>)}</ul>
               ) : <>
-                <label className="gx__file">
+                <div className="gx__file gx__photos">
                   <b>{G.yourCar.photo}</b><span>{G.yourCar.photoHint}</span>
-                  <em className="mono">{G.yourCar.choose}</em>
-                  <input type="file" accept="image/*" onChange={e => { const f = e.target.files?.[0]; if (f) fromPhoto(f); }} />
-                </label>
+                  <div className="gx__shots">
+                    {G.yourCar.views.map((v, i) => (
+                      <label key={v} className={'gx__shot' + (shots[i] ? ' is-on' : '')} style={thumbs[i] ? { backgroundImage: `url(${thumbs[i]})` } : undefined}>
+                        <em className="mono">{v}</em>{!shots[i] && <i>+</i>}
+                        <input type="file" accept="image/*" aria-label={v} onChange={e => { const f = e.target.files?.[0] ?? null; setShots(s => s.map((x, j) => j === i ? f : x)); }} />
+                      </label>
+                    ))}
+                  </div>
+                  <p className="gx__ai mono"><i className={premium?.on ? 'is-on' : ''} />{premium?.on ? `${G.yourCar.premium} · ${premium.left} ${G.yourCar.left}` : G.yourCar.free}</p>
+                  <button type="button" className="gx__cta" disabled={!shots.some(Boolean)} onClick={() => fromPhotos(shots.filter((f): f is File => !!f))}>{G.yourCar.build}</button>
+                </div>
                 <label className="gx__file">
                   <b>{G.yourCar.scan}</b><span>{G.yourCar.scanHint}</span>
                   <em className="mono">{G.yourCar.chooseScan}</em>
@@ -450,7 +477,10 @@ export default function Garage() {
               <button type="button" className={'gx__tool' + (lifted ? ' is-on' : '')} onClick={() => setLifted(v => !v)} aria-pressed={lifted}>⇡ {lifted ? G.lift.down : G.lift.up}</button>
               {!custom && <div className="gx__paints">{diagnose.paints.map(p => <button type="button" key={p.variant} className={paint === p.variant ? 'is-on' : ''} onClick={() => setPaint(p.variant)} aria-label={p.label} title={p.label}><i style={{ background: p.swatch }} /></button>)}</div>}
             </>}
-            {custom && (mode === 'explore' || (mode === 'glass' && step === 'impact')) && <button type="button" className="gx__tool" onClick={() => setTurn(t => 1 - t)}>↻ Turn it around</button>}
+            {custom && (mode === 'explore' || (mode === 'glass' && step === 'impact')) && <>
+              <button type="button" className="gx__tool" onClick={() => setTurn(t => 1 - t)}>↻ Turn it around</button>
+              <button type="button" className={'gx__tool' + (scanLook ? ' is-on' : '')} onClick={() => setScanLook(v => !v)} aria-pressed={scanLook}>{scanLook ? '◐ Photo colours' : '◑ Scan look'}</button>
+            </>}
             {mode === 'glass' && g && !custom && (step === 'glass' || step === 'build') && <>
               <button type="button" className={'gx__tool' + (rain ? ' is-on' : '')} onClick={() => setRain(r => !r)} aria-pressed={rain}>☂ {lab.rain}</button>
               <button type="button" className={'gx__tool' + (road ? ' is-on' : '')} onClick={toggleRoad} aria-pressed={road}>♪ {lab.hear}</button>

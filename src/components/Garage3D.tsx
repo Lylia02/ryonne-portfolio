@@ -11,10 +11,10 @@
    - drive: the turntable turns the car around, the door opens, drive out
    - "use my car": a model from a photo or a scan replaces the car
    ========================================================= */
-import { Suspense, useEffect, useMemo, useReducer, useRef } from 'react';
+import { Suspense, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
-import { CameraControls, CameraControlsImpl, Environment, Lightformer, MeshReflectorMaterial } from '@react-three/drei';
+import { CameraControls, CameraControlsImpl, Environment, Lightformer, MeshReflectorMaterial, PerformanceMonitor } from '@react-three/drei';
 import { DecalGeometry } from 'three/examples/jsm/geometries/DecalGeometry.js';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { gsap } from '@/lib/motion';
@@ -23,6 +23,7 @@ import { diagnose, type GlassId } from '@/lib/site';
 import { parts as PARTS, type PartId, type PartKind } from '@/lib/studio';
 import { bases, type Base, type CrackKind } from '@/lib/lab';
 import type { GarageMode } from '@/lib/garage';
+import { scanTime, setScanLook } from '@/lib/scan';
 import { CANVAS, SPAN, drawBand, drawCrack, drawHeat, drawHud, drawRain, drawSensor, type Drop } from '@/lib/crackgen';
 
 export type V3 = [number, number, number];
@@ -33,7 +34,7 @@ export type Stats = { fps: number; calls: number; tris: number };
 export type Input = { up: boolean; down: boolean; left: boolean; right: boolean; brake: boolean };
 
 type Props = {
-  mode: GarageMode; intro: boolean; lifted: boolean; paint: string; custom: THREE.Object3D | null; customTurn: number;
+  mode: GarageMode; intro: boolean; lifted: boolean; paint: string; custom: THREE.Object3D | null; customTurn: number; scanLook: boolean;
   view: GlassView; picking: boolean; impact: Impact | null; kind: CrackKind; inch: number; runner: number;
   base: Base | null; addons: string[]; rain: boolean; installAt: number | null; installed: boolean; showZone: boolean;
   explode: number; highlight: PartId | null; tags: React.RefObject<Partial<Record<PartId, HTMLElement | null>>>;
@@ -186,7 +187,7 @@ function decal(mesh: THREE.Mesh, p: THREE.Vector3, n: THREE.Vector3, w: number, 
    The garage. Room axes follow the car: +x = the car's front.
    Door in the back wall (−x), windshield wall in front (+x).
    ========================================================= */
-function Garage({ front, doorOpen, lifted, spin, baseId, mode }: { front: THREE.Vector3; doorOpen: boolean; lifted: boolean; spin: React.RefObject<number>; baseId: string | null; mode: GarageMode }) {
+function Garage({ front, doorOpen, lifted, spin, baseId, mode, low }: { front: THREE.Vector3; doorOpen: boolean; lifted: boolean; spin: React.RefObject<number>; baseId: string | null; mode: GarageMode; low: boolean }) {
   const rot = Math.atan2(-front.z, front.x);
   const { W, D, H } = ROOM;
   const door = useRef<THREE.Group>(null), table = useRef<THREE.Group>(null), arms = useRef<THREE.Group>(null);
@@ -228,7 +229,7 @@ function Garage({ front, doorOpen, lifted, spin, baseId, mode }: { front: THREE.
       {/* floor: polished concrete that reflects the car */}
       <mesh rotation-x={-Math.PI / 2} position-y={0}>
         <planeGeometry args={[W, D]} />
-        <MeshReflectorMaterial resolution={512} blur={[400, 120]} mixBlur={1} mixStrength={22} roughness={.85} depthScale={1}
+        <MeshReflectorMaterial resolution={low ? 256 : 512} blur={low ? [200, 60] : [400, 120]} mixBlur={1} mixStrength={22} roughness={.85} depthScale={1}
           minDepthThreshold={.4} maxDepthThreshold={1.3} color="#16171b" metalness={.4} mirror={.6} />
       </mesh>
       {/* ceiling + light bars */}
@@ -353,6 +354,7 @@ function Car(p: Props & { rigRef: React.RefObject<Rig | null>; spin: React.RefOb
     c.rotation.y = along + (size.x >= size.z ? 0 : Math.PI / 2) + p.customTurn * Math.PI;
     c.updateMatrixWorld(true);
   }, [p.custom, p.customTurn, r]);
+  useEffect(() => { if (p.custom) setScanLook(p.custom, p.scanLook); }, [p.custom, p.scanLook]);
 
   /* paint (the glass keeps its own materials) */
   useEffect(() => {
@@ -449,6 +451,7 @@ function Car(p: Props & { rigRef: React.RefObject<Rig | null>; spin: React.RefOb
     const dt = Math.min(dtRaw, .05), t = st.clock.elapsedTime, now = performance.now();
     const g = car.current; if (!g) return;
     const D = drive.current;
+    scanTime.value = t;
 
     /* intro */
     if (p.intro && introT.current >= 0) {
@@ -683,13 +686,16 @@ export default function Garage3D(props: Props) {
   const [, setTick] = useReducer((x: number) => x + 1, 0);
   const onDoor = useMemo(() => (open: boolean) => { if (doorRef.current !== open) { doorRef.current = open; setTick(); } }, [setTick]);
   const orbit = !props.intro && props.mode !== 'drive';
+  // slower computers: when the frame rate drops, render fewer pixels and a lighter floor reflection
+  const [low, setLow] = useState(false);
   return (
-    <Canvas className="gx__canvas" dpr={[1, 1.75]} frameloop={props.active ? 'always' : 'never'}
+    <Canvas className="gx__canvas" dpr={low ? 1 : [1, 1.5]} frameloop={props.active ? 'always' : 'never'}
       camera={{ position: [9, 2, 9], fov: 40, near: .05, far: 300 }}
       gl={{ antialias: true, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' }}>
       <color attach="background" args={['#07080b']} />
+      <PerformanceMonitor onDecline={() => setLow(true)} flipflops={1} />
       {orbit && (
-        <CameraControls makeDefault smoothTime={.7} draggingSmoothTime={.12}
+        <CameraControls makeDefault smoothTime={.45} draggingSmoothTime={.12} dollySpeed={1.8}
           minDistance={.6} maxDistance={MAXD} minPolarAngle={.15} maxPolarAngle={Math.PI / 2 - .04}
           mouseButtons={{ left: ACTION.ROTATE, middle: ACTION.NONE, right: ACTION.NONE, wheel: ACTION.DOLLY }}
           touches={{ one: props.touch ? ACTION.NONE : ACTION.TOUCH_ROTATE, two: ACTION.TOUCH_DOLLY_ROTATE, three: ACTION.NONE }} />
@@ -703,7 +709,7 @@ export default function Garage3D(props: Props) {
       </Environment>
       <Suspense fallback={null}>
         <Car {...props} rigRef={rigRef} spin={spin} onDoor={onDoor} />
-        <Room rigRef={rigRef} doorOpen={doorRef.current} lifted={props.lifted} spin={spin} baseId={props.base?.id ?? null} mode={props.mode} />
+        <Room rigRef={rigRef} low={low} doorOpen={doorRef.current} lifted={props.lifted} spin={spin} baseId={props.base?.id ?? null} mode={props.mode} />
       </Suspense>
       {orbit && <Cam rigRef={rigRef} mode={props.mode} view={props.view} impact={props.impact} lifted={props.lifted} panel={props.panel} stacked={props.stacked} />}
       <Hooks onReady={props.onReady} />
@@ -712,7 +718,7 @@ export default function Garage3D(props: Props) {
 }
 
 /* the room waits for the car (its axes follow the car) */
-function Room({ rigRef, ...rest }: { rigRef: React.RefObject<Rig | null>; doorOpen: boolean; lifted: boolean; spin: React.RefObject<number>; baseId: string | null; mode: GarageMode }) {
+function Room({ rigRef, ...rest }: { rigRef: React.RefObject<Rig | null>; low: boolean; doorOpen: boolean; lifted: boolean; spin: React.RefObject<number>; baseId: string | null; mode: GarageMode }) {
   const gltf = useCarModel(); // same suspense as the car: rigRef is set right after
   const front = useMemo(() => {
     const root = gltf.scene, get = (n: string) => root.getObjectByName(n)!;
